@@ -2,162 +2,92 @@ import os
 import shutil
 import subprocess
 import tempfile
-from typing import List, Optional
-
-import requests
-from fastapi import BackgroundTasks, FastAPI, Header, HTTPException
+import urllib.request
+from typing import List
+from fastapi import FastAPI, Header, HTTPException, BackgroundTasks
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="Free FFmpeg Shorts Render Server", version="1.0.0")
+app = FastAPI()
+API_SECRET = os.getenv("API_SECRET", "")
 
-API_SECRET = os.getenv("API_SECRET", "CHANGE_ME_STRONG_SECRET")
 
-
-class ClipItem(BaseModel):
+class Clip(BaseModel):
     video_url: str
-    audio_url: Optional[str] = None
+    audio_url: str
 
 
 class RenderRequest(BaseModel):
-    clips: List[ClipItem]
+    clips: List[Clip]
     clip_duration: float = 5.0
-    width: int = 1080
-    height: int = 1920
-    fps: int = 30
 
 
-def download_file(url: str, dest_path: str) -> None:
-    headers = {"User-Agent": "Mozilla/5.0"}
-    with requests.get(url, headers=headers, stream=True, allow_redirects=True, timeout=120) as r:
-        r.raise_for_status()
-        with open(dest_path, "wb") as f:
-            for chunk in r.iter_content(chunk_size=1024 * 64):
-                if chunk:
-                    f.write(chunk)
-
-
-def has_audio_stream(video_path: str) -> bool:
-    cmd = [
-        "ffprobe", "-v", "error",
-        "-select_streams", "a",
-        "-show_entries", "stream=codec_type",
-        "-of", "csv=p=0",
-        video_path,
-    ]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    return bool(res.stdout.strip())
-
-
-def run_ffmpeg(cmd: List[str]) -> None:
-    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    if result.returncode != 0:
-        raise RuntimeError(f"FFmpeg error: {result.stderr[-1000:]}")
+def download_file(url: str, dest: str):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=60) as resp, open(dest, "wb") as out:
+        shutil.copyfileobj(resp, out)
 
 
 @app.get("/health")
-def health_check():
+def health():
     return {"status": "ok", "service": "ffmpeg-render-server"}
 
 
 @app.post("/render")
 def render_video(
-    payload: RenderRequest,
+    req: RenderRequest,
     background_tasks: BackgroundTasks,
-    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    x_api_key: str = Header(default=""),
 ):
     if API_SECRET and x_api_key != API_SECRET:
-        raise HTTPException(status_code=401, detail="Invalid or missing X-API-Key")
+        raise HTTPException(status_code=401, detail="Invalid API key")
 
-    if not payload.clips:
-        raise HTTPException(status_code=400, detail="clips list cannot be empty")
-
-    work_dir = tempfile.mkdtemp(prefix="shorts_render_")
-    background_tasks.add_task(shutil.rmtree, work_dir, True)
-
+    tmpdir = tempfile.mkdtemp()
     try:
-        normalized_paths = []
-        vf_filter = (
-            f"scale={payload.width}:{payload.height}:force_original_aspect_ratio=increase,"
-            f"crop={payload.width}:{payload.height},fps={payload.fps},format=yuv420p"
+        processed_files = []
+        dur = str(req.clip_duration)
+
+        for i, clip in enumerate(req.clips):
+            raw_v = os.path.join(tmpdir, f"v_{i}.mp4")
+            raw_a = os.path.join(tmpdir, f"a_{i}.mp3")
+            out_c = os.path.join(tmpdir, f"c_{i}.mp4")
+
+            download_file(clip.video_url, raw_v)
+            download_file(clip.audio_url, raw_a)
+
+            cmd = [
+                "ffmpeg", "-y", "-threads", "1",
+                "-i", raw_v, "-i", raw_a,
+                "-t", dur,
+                "-vf", "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,fps=30",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
+                "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-shortest", out_c,
+            ]
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            os.remove(raw_v)
+            os.remove(raw_a)
+            processed_files.append(out_c)
+
+        list_path = os.path.join(tmpdir, "list.txt")
+        with open(list_path, "w") as f:
+            for p in processed_files:
+                f.write(f"file '{p}'\n")
+
+        final_path = os.path.join(tmpdir, "final.mp4")
+        subprocess.run(
+            ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_path, "-c", "copy", final_path],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         )
 
-        for idx, clip in enumerate(payload.clips):
-            raw_video = os.path.join(work_dir, f"raw_v_{idx}.mp4")
-            download_file(clip.video_url, raw_video)
+        background_tasks.add_task(shutil.rmtree, tmpdir, True)
+        return FileResponse(final_path, media_type="video/mp4", filename="final.mp4")
 
-            norm_clip = os.path.join(work_dir, f"norm_{idx}.mp4")
-
-            if clip.audio_url and clip.audio_url.strip():
-                raw_audio = os.path.join(work_dir, f"raw_a_{idx}.mp3")
-                download_file(clip.audio_url, raw_audio)
-                cmd = [
-                    "ffmpeg", "-y",
-                    "-i", raw_video,
-                    "-i", raw_audio,
-                    "-t", str(payload.clip_duration),
-                    "-vf", vf_filter,
-                    "-map", "0:v:0",
-                    "-map", "1:a:0",
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-                    "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
-                    "-shortest",
-                    norm_clip,
-                ]
-            elif has_audio_stream(raw_video):
-                # Keep built-in audio from video model (e.g., LTX-2.5 / Veo 3.1 / Kling 2.6)
-                cmd = [
-                    "ffmpeg", "-y",
-                    "-i", raw_video,
-                    "-t", str(payload.clip_duration),
-                    "-vf", vf_filter,
-                    "-map", "0:v:0",
-                    "-map", "0:a:0",
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-                    "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
-                    norm_clip,
-                ]
-            else:
-                # Add silent stereo track so concat never fails on silent clips
-                cmd = [
-                    "ffmpeg", "-y",
-                    "-i", raw_video,
-                    "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
-                    "-t", str(payload.clip_duration),
-                    "-vf", vf_filter,
-                    "-map", "0:v:0",
-                    "-map", "1:a:0",
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
-                    "-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2",
-                    "-shortest",
-                    norm_clip,
-                ]
-
-            run_ffmpeg(cmd)
-            normalized_paths.append(norm_clip)
-
-        concat_list = os.path.join(work_dir, "concat.txt")
-        with open(concat_list, "w", encoding="utf-8") as f:
-            for path in normalized_paths:
-                f.write(f"file '{path}'\n")
-
-        final_output = os.path.join(work_dir, "final_short.mp4")
-        concat_cmd = [
-            "ffmpeg", "-y",
-            "-f", "concat", "-safe", "0",
-            "-i", concat_list,
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
-            "-c:a", "aac", "-b:a", "192k",
-            "-movflags", "+faststart",
-            final_output,
-        ]
-        run_ffmpeg(concat_cmd)
-
-        return FileResponse(
-            path=final_output,
-            media_type="video/mp4",
-            filename="final_short.mp4",
-        )
-
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc))
+    except Exception as e:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        raise HTTPException(status_code=500, detail=str(e))
