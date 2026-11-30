@@ -55,13 +55,12 @@ def render_video(
             download_file(clip.video_url, raw_v)
             download_file(clip.audio_url, raw_a)
 
+            # دمج الصوت مع الفيديو بدون إعادة ترميز الفيديو (سريع جداً وبأقل رام)
             cmd = [
-                "ffmpeg", "-y", "-threads", "1",
+                "ffmpeg", "-y",
                 "-i", raw_v, "-i", raw_a,
                 "-t", dur,
-                "-vf", "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,fps=30",
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "26",
-                "-pix_fmt", "yuv420p",
+                "-c:v", "copy",
                 "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
                 "-map", "0:v:0", "-map", "1:a:0",
                 "-shortest", out_c,
